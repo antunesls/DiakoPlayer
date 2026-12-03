@@ -32,7 +32,8 @@ function tomPadrao(r) {
   if (!r) return '';
   if (typeof r.tomSelecionado === 'string') return r.tomSelecionado;
   const linha = String(r.tomDiakonia || '').split(/\r?\n/)[0];
-  const m = linha.match(/(?:^|[^A-Za-z])([A-G](?:#|b)?m?)(?=$|[^A-Za-z#])/i);
+  // Só notas maiúsculas: sem o /i, palavras como "a definir" ou "em breve" não viram tom.
+  const m = linha.match(/(?:^|[^A-Za-z])([A-G](?:#|b)?m?)(?=$|[^A-Za-z#])/);
   return m ? m[1] : '';
 }
 
@@ -132,15 +133,32 @@ function createHub({ getConfig, setConfig }) {
   }
 
   /** GET autenticado; com a sessão vencida, entra de novo com a senha guardada (cifrada) no PC. */
+  let sessionPromise = null;
+  async function renovarSessao() {
+    // Várias rotas podem receber 401 juntas (escala + repertório): um único login.
+    if (sessionPromise) return sessionPromise;
+    const c = cfg();
+    const senha = decifrar(c.senha);
+    if (!senha) throw Object.assign(new Error('Sessão do DiakoHub vencida. Informe a senha de novo no PC.'), { status: 401 });
+    sessionPromise = (async () => {
+      const { token } = await http(c.url, 'POST', '/api/login', { body: { usuario: c.usuario, senha } });
+      setConfig({ diakohub: { ...cfg(), token } });
+      return token;
+    })();
+    try {
+      return await sessionPromise;
+    } finally {
+      sessionPromise = null;
+    }
+  }
+
   async function get(rota) {
     const c = cfg();
     try {
       return await http(c.url, 'GET', rota, { token: c.token });
     } catch (e) {
-      const senha = decifrar(c.senha);
-      if (e.status !== 401 || !senha) throw e;
-      const { token } = await http(c.url, 'POST', '/api/login', { body: { usuario: c.usuario, senha } });
-      setConfig({ diakohub: { ...c, token } });
+      if (e.status !== 401) throw e;
+      const token = await renovarSessao();
       return http(c.url, 'GET', rota, { token });
     }
   }

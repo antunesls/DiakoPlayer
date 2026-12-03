@@ -39,7 +39,7 @@ function clientId() {
 const S = {
   conn: null, // {id, name, url}
   token: null,
-  features: { diako: false, playSong: false, culto: false },
+  features: { diako: false, playSong: false, culto: false, fade: false, pads: false, stopAfter: false },
   song: null,
   isPlaying: false,
   position: 0,
@@ -63,6 +63,9 @@ const S = {
   cultoFromLink: false,
   repertorio: null,
   searchSrc: 'yt', // 'yt' = YouTube Music; 'rep' = repertório da igreja
+  stopAfter: false, // pausa quando a música atual terminar
+  fadeActive: false, // fade-out rodando no PC
+  pads: { active: false, key: '', volume: 35 },
 };
 
 // ---------------- utilidades ----------------
@@ -153,7 +156,12 @@ async function api(method, path, body, opt = {}) {
   }
   if ((res.status === 401 || res.status === 403) && !opt.noAuth && conn === S.conn) {
     await authorize();
-    res = await doFetch();
+    try {
+      res = await doFetch();
+    } catch {
+      setOnline(false);
+      throw new Error('Não foi possível alcançar o PC');
+    }
   }
   setOnline(true);
   if (!res.ok) {
@@ -205,6 +213,7 @@ function setOnline(on) {
   if (S.online === on) return;
   S.online = on;
   renderConn();
+  syncMediaSession();
 }
 
 function renderConn() {
@@ -219,7 +228,25 @@ function renderConn() {
 async function connect(conn) {
   const seq = ++S.connectSeq;
   closeSocket();
-  Object.assign(S, { conn, token: tokens()[conn.url] || null, song: null, online: false, queue: [], volume: null, cultoData: null, repertorio: null });
+  // Cancela uma aprovação pendente do player anterior (o token não pode ir para o PC errado).
+  if (authAbort) {
+    try {
+      authAbort.abort();
+    } catch {}
+  }
+  Object.assign(S, {
+    conn,
+    token: tokens()[conn.url] || null,
+    song: null,
+    online: false,
+    queue: [],
+    volume: null,
+    cultoData: null,
+    repertorio: null,
+    stopAfter: false,
+    fadeActive: false,
+    pads: { active: false, key: '', volume: store.get('padVolume', 35) },
+  });
   store.set('active', conn.id);
   renderConn();
   render();
@@ -227,9 +254,16 @@ async function connect(conn) {
   try {
     const info = await api('GET', '/api/v1/info', undefined, { noAuth: true, timeout: 4000 });
     const f = info?.features || [];
-    S.features = { diako: info?.app === 'diakoplayer', playSong: f.includes('play-song'), culto: f.includes('culto') };
+    S.features = {
+      diako: info?.app === 'diakoplayer',
+      playSong: f.includes('play-song'),
+      culto: f.includes('culto'),
+      fade: f.includes('fade'),
+      pads: f.includes('pads'),
+      stopAfter: f.includes('stop-after'),
+    };
   } catch {
-    S.features = { diako: false, playSong: false, culto: false };
+    S.features = { diako: false, playSong: false, culto: false, fade: false, pads: false, stopAfter: false };
   }
   if (seq !== S.connectSeq) return;
   applyFeatures();
@@ -240,6 +274,7 @@ async function connect(conn) {
     openSocket();
     loadQueue(true);
     loadCulto();
+    refreshPads();
   } catch (e) {
     toast(e.message, true);
   }
@@ -307,6 +342,8 @@ function handleEvent(m) {
       if (m.repeat) S.repeat = m.repeat;
       S.shuffle = !!m.shuffle;
       if (m.like) S.like = m.like;
+      if (m.stopAfter !== undefined) S.stopAfter = !!m.stopAfter;
+      if (m.fadeActive !== undefined) S.fadeActive = !!m.fadeActive;
       break;
     case 'VIDEO_CHANGED':
       applySong(m.song || null);
@@ -333,6 +370,16 @@ function handleEvent(m) {
     case 'LIKE_CHANGED':
       S.like = m.like || 'INDIFFERENT';
       break;
+    case 'STOP_AFTER_CHANGED':
+      S.stopAfter = !!m.armed;
+      if (m.triggered) toast('Pausado no fim da faixa. Aperte TOCAR para seguir.');
+      break;
+    case 'FADE_CHANGED':
+      S.fadeActive = !!m.active;
+      break;
+    case 'PADS_CHANGED':
+      applyPads(m);
+      break;
   }
   render();
 }
@@ -344,7 +391,11 @@ function applySong(song) {
   S.song = song;
   if (song) {
     S.isPlaying = !song.isPaused;
-    if (!S.seeking && song.elapsedSeconds !== undefined) setPosition(song.elapsedSeconds);
+    if (!S.seeking && song.elapsedSeconds !== undefined) {
+      // O polling traz o tempo arredondado: não deixa a barra voltar alguns segundos.
+      const delta = Math.abs(song.elapsedSeconds - currentPosition());
+      if (!S.isPlaying || delta > 3) setPosition(song.elapsedSeconds);
+    }
   } else {
     S.isPlaying = false;
   }
@@ -401,7 +452,7 @@ function render() {
     : S.conn
       ? 'Escolha uma música no PC ou busque aqui'
       : 'Toque em "Sem conexão" para escolher o PC';
-  document.title = s ? `${s.isPaused === false || S.isPlaying ? '▶' : '❚❚'} ${s.title} — DiakoPlayer` : 'DiakoPlayer';
+  document.title = s ? `${S.isPlaying ? '▶' : '❚❚'} ${s.title} — DiakoPlayer` : 'DiakoPlayer';
 
   const art = s ? bigThumb(s.imageSrc, 144) : '';
   if (art !== lastArt) {
@@ -426,8 +477,10 @@ function render() {
   $('repeatLabel').textContent = { NONE: 'Repetir', ALL: 'Repetir todas', ONE: 'Repetir uma' }[S.repeat] || 'Repetir';
   $('muteBtn').classList.toggle('on', S.muted);
   $('muteLabel').textContent = S.muted ? 'Som de volta' : 'Silenciar';
-  $('fadeBtn').classList.toggle('on', !!fadeJob);
-  $('fadeLabel').textContent = fadeJob ? 'Cancelar' : 'Baixar aos poucos';
+  $('fadeBtn').classList.toggle('on', !!(fadeJob || S.fadeActive));
+  $('fadeLabel').textContent = fadeJob || S.fadeActive ? 'Cancelar' : 'Baixar aos poucos';
+  $('stopAfterBtn').classList.toggle('on', S.stopAfter);
+  $('stopAfterLabel').textContent = S.stopAfter ? 'Pausa armada' : 'Pausar no fim';
 
   const vol = S.volume;
   $('volVal').textContent = vol === null ? '–' : S.muted ? 'MUDO' : `${Math.round(vol)}%`;
@@ -442,13 +495,22 @@ function render() {
   markCurrentInQueue();
   markCurrentInCulto();
   renderUpNext();
+  syncMediaSession();
+  // O aviso "o aleatório está ligado" depende do estado atual do player.
+  if (S.cultoData && lastShuffle !== S.shuffle) {
+    lastShuffle = S.shuffle;
+    renderCulto();
+  }
 }
+
+let lastShuffle = null;
 
 let upNextKey = '';
 function renderUpNext() {
   const id = S.song?.videoId;
-  let cur = S.queue.findIndex((q) => q.videoId === id);
-  if (cur < 0) cur = S.queue.findIndex((q) => q.selected);
+  // O item marcado como atual manda (a mesma faixa pode aparecer várias vezes na fila).
+  let cur = S.queue.findIndex((q) => q.selected);
+  if (cur < 0) cur = S.queue.findIndex((q) => q.videoId === id);
   const next = cur >= 0 ? S.queue.slice(cur + 1, cur + 3) : [];
   const key = next.map((q) => q.index + q.videoId).join('|') + (S.conn ? '1' : '0');
   if (key === upNextKey) return;
@@ -490,7 +552,7 @@ function paintRange(el) {
 }
 
 // ---------------- ações ----------------
-const post = (path, body) => api('POST', path, body);
+const post = (path, body, opt) => api('POST', path, body, opt);
 
 async function action(name) {
   if (!S.conn) return openSettings();
@@ -547,6 +609,9 @@ async function action(name) {
       case 'fade':
         await fadeOut();
         break;
+      case 'stopAfter':
+        await toggleStopAfter();
+        break;
     }
   } catch (e) {
     toast(e.message, true);
@@ -570,19 +635,103 @@ window.diakoVolumeStep = (dir) => {
   toast(`Volume do PC: ${S.volume}%`);
 };
 
-// "Baixar aos poucos": reduz o volume até zero, pausa e devolve o volume original
-// (assim a próxima música começa no nível normal). Apertar de novo cancela.
+// ---------------- ponte com o app Android (notificação / botão voltar) ----------------
+let mediaKey = '';
+/** Mantém a notificação e a tela de bloqueio do Android com a música atual. */
+function syncMediaSession() {
+  if (!isNative || !window.DiakoNative || !window.DiakoNative.mediaUpdate) return;
+  const s = S.song;
+  const lv = s ? louvorPos(s.videoId) : null;
+  const online = !!S.conn && S.online;
+  const key = [online, s?.videoId, s?.title, S.isPlaying, S.stopAfter, !!(fadeJob || S.fadeActive), lv?.ordem].join('|');
+  if (key === mediaKey) return;
+  mediaKey = key;
+  const payload = {
+    connected: online,
+    playing: S.isPlaying,
+    title: s ? s.title : 'DiakoPlayer',
+    artist: s
+      ? [s.artist, lv ? `Louvor ${lv.ordem}/${lv.total}${lv.tom ? ' · ' + lv.tom : ''}` : ''].filter(Boolean).join(' · ')
+      : online
+        ? 'Conectado ao PC'
+        : 'Sem conexão com o PC',
+    art: s && s.imageSrc ? bigThumb(s.imageSrc, 256) : '',
+    stopAfter: S.stopAfter,
+    fadeActive: !!(fadeJob || S.fadeActive),
+  };
+  try {
+    window.DiakoNative.mediaUpdate(JSON.stringify(payload));
+  } catch {}
+}
+
+// Comandos vindos da notificação / tela de bloqueio.
+window.diakoMediaCommand = (cmd) => {
+  if (cmd === 'fade') return action('fade');
+  if (cmd === 'stopAfter') return toggleStopAfter();
+  if (cmd === 'playpause') return action('toggle');
+  if (cmd === 'next' || cmd === 'prev') return action(cmd);
+};
+
+// Botão Voltar do Android: fecha o que estiver aberto antes de minimizar. Retorna true se tratou.
+window.diakoBack = () => {
+  for (const id of ['pads', 'confirm', 'settings']) {
+    const d = $(id);
+    if (d && d.open) {
+      if (id === 'confirm') closeConfirm(false);
+      else d.close();
+      return true;
+    }
+  }
+  if ((document.body.dataset.tab || 'player') !== 'player') {
+    setTab('player');
+    return true;
+  }
+  return false;
+};
+
+// "Baixar aos poucos": reduz o volume até zero, pausa e devolve o volume original.
+// No DiakoPlayer o fade roda no PC (não falha se o Wi-Fi piscar ou a tela apagar);
+// em outros players (pear-desktop) cai no fade local.
 let fadeJob = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function fadeOut() {
-  if (fadeJob) {
-    fadeJob.cancel = true;
+  if (fadeJob || S.fadeActive) {
+    if (fadeJob) fadeJob.cancel = true;
+    if (S.features.fade) {
+      try {
+        await post('/api/v1/fade-out', { cancel: true });
+      } catch (e) {
+        toast(e.message, true);
+      }
+      S.fadeActive = false;
+      render();
+    }
     return;
   }
   if (!S.isPlaying) return toast('Nada tocando agora');
+  const secs = Number(store.get('fadeSecs', 5)) || 5;
+  if (S.features.fade) {
+    try {
+      S.fadeActive = true;
+      render();
+      // O POST só responde quando o fade termina: o timeout normal (8 s) seria curto.
+      await post('/api/v1/fade-out', { seconds: secs }, { timeout: (secs + 15) * 1000 });
+      S.fadeActive = false;
+      render();
+    } catch (e) {
+      S.fadeActive = false;
+      render();
+      toast(e.message, true);
+    }
+    return;
+  }
+  return fadeLocal(secs);
+}
+
+async function fadeLocal(secs) {
   const job = (fadeJob = { cancel: false });
   const start = S.volume ?? 50;
-  const secs = Number(store.get('fadeSecs', 5)) || 5;
   const steps = Math.max(8, secs * 5);
   render();
   try {
@@ -596,6 +745,8 @@ async function fadeOut() {
     }
     if (!job.cancel) {
       await post('/api/v1/pause');
+      // Deixa o player estabilizar a pausa antes de devolver o volume (evita estalo).
+      await sleep(350);
       S.isPlaying = false;
     }
   } finally {
@@ -605,6 +756,21 @@ async function fadeOut() {
     fadeJob = null;
     render();
     toast(job.cancel ? 'Cancelado: volume de volta' : `Pausado. Volume voltou para ${start}%`);
+  }
+}
+
+/** Pausa quando a música atual terminar (modo "stop after track"). */
+async function toggleStopAfter() {
+  if (!S.conn) return openSettings();
+  S.stopAfter = !S.stopAfter;
+  render();
+  try {
+    await post('/api/v1/stop-after-track', { armed: S.stopAfter });
+    toast(S.stopAfter ? 'Vou pausar quando esta música terminar' : 'Pausa no fim desligada');
+  } catch (e) {
+    S.stopAfter = !S.stopAfter;
+    render();
+    toast(e.message, true);
   }
 }
 
@@ -879,8 +1045,21 @@ const hojeIso = () => {
 const quando = (iso) =>
   iso ? new Date(iso).toLocaleString('pt-BR', { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
 
+const NEEDS = {
+  culto: () => !!S.features.culto,
+  pads: () => !!S.features.pads,
+  stopAfter: () => !!S.features.stopAfter,
+};
+
 function applyFeatures() {
-  document.querySelectorAll('[data-needs="culto"]').forEach((e) => (e.hidden = !S.features.culto));
+  document.querySelectorAll('[data-needs]').forEach((e) => {
+    const ok = String(e.dataset.needs)
+      .split(/\s*,\s*/)
+      .every((n) => !NEEDS[n] || NEEDS[n]());
+    e.hidden = !ok;
+  });
+  const extrasRow = $('extrasRow');
+  if (extrasRow) extrasRow.hidden = !S.features.pads && !S.features.stopAfter;
   if (!S.features.culto) {
     S.searchSrc = 'yt';
     paintSrc();
@@ -1001,7 +1180,7 @@ function renderCulto() {
 
   const ol = el('ol', 'setlist');
   for (const m of c.musicas) {
-    const li = el('li', 'song' + (m.videoId ? '' : ' missing'));
+    const li = el('li', 'song' + (m.videoId ? ' playable' : ' missing'));
     if (m.videoId) li.dataset.videoId = m.videoId;
     const text = el('div', 'item-text');
     const sub = m.videoId ? [m.cantor, m.bpm && `${m.bpm} BPM`].filter(Boolean).join(' • ') : 'sem link do YouTube no repertório';
@@ -1014,6 +1193,8 @@ function renderCulto() {
         iconBtn('i-playnext', 'Tocar a seguir', () => enqueue(m.videoId, 'INSERT_AFTER_CURRENT_VIDEO')),
         iconBtn('i-add', 'Adicionar ao fim da fila', () => enqueue(m.videoId, 'INSERT_AT_END')),
       );
+      li.title = 'Tocar esta música';
+      li.addEventListener('click', () => playFromCulto(m.videoId));
     } else {
       actions.append(iconBtn('i-search', 'Buscar no YouTube Music', () => searchFor(`${m.titulo} ${m.cantor}`.trim())));
     }
@@ -1039,7 +1220,7 @@ async function montarFila(c) {
     : S.queue.length
       ? 'Trocar a fila atual pelas músicas do louvor?'
       : null;
-  if (pergunta && !confirm(pergunta)) return;
+  if (pergunta && !(await askConfirm(pergunta, { title: 'Montar a fila do louvor', ok: 'Trocar a fila' }))) return;
   loadingSetlist = true;
   renderCulto();
   try {
@@ -1052,6 +1233,26 @@ async function montarFila(c) {
     loadingSetlist = false;
     renderCulto();
   }
+}
+
+/**
+ * Clicar numa música da escala: se ela já está na fila, pula para ela (sem duplicar);
+ * se já é a atual e está pausada, dá o play; se não está na fila, toca na hora.
+ */
+async function playFromCulto(videoId) {
+  if (!S.conn) return openSettings();
+  const inQueue = S.queue.find((q) => q.videoId === videoId);
+  if (inQueue?.selected) {
+    if (!S.isPlaying) await action('toggle');
+    else toast('Esta já é a música tocando');
+    return;
+  }
+  if (inQueue) {
+    await jumpQueue(inQueue.index);
+    toast('Pulando para esta música');
+    return;
+  }
+  await playNow(videoId);
 }
 
 // Busca no repertório da igreja (lista que o PC trouxe do DiakoHub).
@@ -1126,6 +1327,106 @@ function applyHash() {
     setTab('culto');
     loadCulto();
   }
+}
+
+// ---------------- confirmação (substitui o confirm() nativo, que falha no APK) ----------------
+let confirmResolve = null;
+function askConfirm(text, { title = 'Confirmar', ok = 'Confirmar' } = {}) {
+  return new Promise((resolve) => {
+    // Se já havia uma pergunta aberta, ela é negada (nunca deixar promise pendurada).
+    if (confirmResolve) {
+      const before = confirmResolve;
+      confirmResolve = null;
+      before(false);
+    }
+    confirmResolve = resolve;
+    $('confirmTitle').textContent = title;
+    $('confirmText').textContent = text;
+    $('confirmYes').textContent = ok;
+    if (!$('confirm').open) $('confirm').showModal();
+  });
+}
+function closeConfirm(ok) {
+  const r = confirmResolve;
+  confirmResolve = null;
+  if ($('confirm').open) $('confirm').close();
+  if (r) r(ok);
+}
+
+// ---------------- fundo de oração (pads no PC) ----------------
+const PAD_KEYS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const PAD_ENHARMONIC = { Db: 'C#', Eb: 'D#', Gb: 'F#', Ab: 'G#', Bb: 'A#' };
+
+function padTom(tom) {
+  const m = String(tom || '').trim().match(/^([A-G])([#b]?)/);
+  if (!m) return '';
+  const nota = m[1] + m[2];
+  return PAD_ENHARMONIC[nota] || nota;
+}
+
+function applyPads(p) {
+  if (!p || typeof p !== 'object') return;
+  S.pads = {
+    active: !!p.active,
+    key: p.key || S.pads.key || '',
+    volume: p.volume === undefined || p.volume === null ? S.pads.volume : Number(p.volume),
+  };
+  paintPads();
+}
+
+function paintPads() {
+  const btn = $('padsBtn');
+  const toggle = $('padToggle');
+  if (btn) {
+    btn.classList.toggle('on', S.pads.active);
+    btn.textContent = S.pads.active ? `Pad ${S.pads.key || ''} tocando` : 'Fundo de oração';
+  }
+  if (!toggle) return;
+  toggle.textContent = S.pads.active ? 'Parar pad' : 'Tocar pad';
+  toggle.classList.toggle('on', S.pads.active);
+  if (S.pads.key && PAD_KEYS.includes(S.pads.key)) $('padKey').value = S.pads.key;
+  $('padVol').value = String(Math.round(S.pads.volume));
+  $('padVolVal').textContent = `${Math.round(S.pads.volume)}%`;
+}
+
+async function refreshPads() {
+  if (!S.features.pads) return paintPads();
+  try {
+    applyPads(await api('GET', '/api/v1/pads'));
+  } catch {}
+}
+
+let padTimer = null;
+function setPads(patch, immediate = false) {
+  Object.assign(S.pads, patch);
+  paintPads();
+  store.set('padVolume', S.pads.volume);
+  clearTimeout(padTimer);
+  padTimer = setTimeout(
+    async () => {
+      try {
+        applyPads(await post('/api/v1/pads', { active: S.pads.active, key: S.pads.key, volume: S.pads.volume }));
+      } catch (e) {
+        toast(e.message, true);
+      }
+    },
+    immediate ? 0 : 200,
+  );
+}
+
+function openPads() {
+  if (!S.conn) return openSettings();
+  const lv = S.song ? louvorPos(S.song.videoId) : null;
+  const sugerido = padTom(lv?.tom);
+  // Sugere o tom da música do louvor; se o pad já está tocando, mantém o tom atual.
+  if (!S.pads.active) S.pads.key = sugerido || S.pads.key || 'C';
+  $('padHint').textContent = sugerido
+    ? `Tom do louvor atual: ${sugerido}.`
+    : S.pads.active
+      ? `Tocando em ${S.pads.key}.`
+      : 'Escolha o tom do pad e aperte Tocar.';
+  paintPads();
+  if (!$('pads').open) $('pads').showModal();
 }
 
 // ---------------- configurações ----------------
@@ -1225,15 +1526,33 @@ window.onDiakoDiscovered = (json) => {
   }
 };
 
+let wakeLock = null;
 function applyKeepAwake(on) {
   store.set('keepAwake', on);
   if (isNative) {
     try {
       window.DiakoNative.keepScreenOn(on);
     } catch {}
-  } else if ('wakeLock' in navigator && on) {
-    navigator.wakeLock.request('screen').catch(() => {});
+    return;
   }
+  if (!('wakeLock' in navigator)) return;
+  if (!on) {
+    try {
+      wakeLock?.release();
+    } catch {}
+    wakeLock = null;
+    return;
+  }
+  if (wakeLock) return;
+  navigator.wakeLock
+    .request('screen')
+    .then((sentinel) => {
+      wakeLock = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (wakeLock === sentinel) wakeLock = null;
+      });
+    })
+    .catch(() => {});
 }
 
 // ---------------- abas ----------------
@@ -1288,7 +1607,7 @@ function bind() {
 
   $('queueRefresh').addEventListener('click', () => loadQueue());
   $('queueClear').addEventListener('click', async () => {
-    if (!confirm('Limpar toda a fila do player?')) return;
+    if (!(await askConfirm('Limpar toda a fila do player?', { title: 'Limpar fila', ok: 'Limpar' }))) return;
     try {
       await api('DELETE', '/api/v1/queue');
       S.queue = [];
@@ -1329,6 +1648,28 @@ function bind() {
   $('settingsBtn').addEventListener('click', openSettings);
   $('connBtn').addEventListener('click', openSettings);
   $('settingsClose').addEventListener('click', () => $('settings').close());
+
+  // Confirmação própria (funciona no APK, onde confirm() retorna sempre falso).
+  $('confirmYes').addEventListener('click', () => closeConfirm(true));
+  $('confirmNo').addEventListener('click', () => closeConfirm(false));
+  $('confirmClose').addEventListener('click', () => closeConfirm(false));
+  $('confirm').addEventListener('cancel', (e) => {
+    e.preventDefault();
+    closeConfirm(false);
+  });
+  $('confirm').addEventListener('close', () => closeConfirm(false));
+
+  // Fundo de oração (pads).
+  $('padsBtn').addEventListener('click', openPads);
+  $('padsClose').addEventListener('click', () => $('pads').close());
+  for (const k of PAD_KEYS) {
+    const o = el('option', '', k);
+    o.value = k;
+    $('padKey').append(o);
+  }
+  $('padKey').addEventListener('change', (e) => setPads({ key: e.target.value }, true));
+  $('padVol').addEventListener('input', (e) => setPads({ volume: Number(e.target.value) }));
+  $('padToggle').addEventListener('click', () => setPads({ active: !S.pads.active }, true));
   $('discoverBtn').addEventListener('click', discover);
   $('addForm').addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1351,8 +1692,10 @@ function bind() {
   $('authCancel').addEventListener('click', () => authAbort?.abort());
 
   document.addEventListener('keydown', (e) => {
-    if (e.target.closest('input, textarea') && e.target.type !== 'range') return;
-    if ($('settings').open || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target.closest('input, textarea, select') && e.target.type !== 'range') return;
+    if ($('settings').open || $('confirm').open || $('pads').open) return;
+    if (!$('authOverlay').hidden) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key.toLowerCase();
     const map = { ' ': 'toggle', k: 'toggle', n: 'next', p: 'prev', l: 'like', d: 'dislike', s: 'shuffle', r: 'repeat', m: 'mute', f: 'fade', arrowleft: 'back10', arrowright: 'fwd10' };
     if (map[k]) {
@@ -1380,6 +1723,7 @@ function bind() {
 async function boot() {
   bind();
   setTab('player');
+  paintPads();
   render();
   setInterval(tickProgress, 250);
   setInterval(() => loadCulto(), 5 * 60 * 1000);

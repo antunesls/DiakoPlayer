@@ -54,12 +54,23 @@ Abra `http://IP-DO-PC:26538/` (ou leia o QR code). No Chrome do Android dá para
 
 ## Recursos do controle
 Interface "Palco": botões grandes e alto contraste, feita para operar ao vivo.
-**Baixar aos poucos** abaixa o volume até zero, pausa e devolve o volume original (3 a 12 s, ajustável nas configurações; tecla `F`; apertar de novo cancela).
+**Baixar aos poucos** abaixa o volume até zero, pausa e devolve o volume original (3 a 12 s,
+ajustável nas configurações; tecla `F`; apertar de novo cancela). O fade roda **no PC**, então
+continua funcionando se o Wi-Fi oscilar ou a tela do celular apagar, e o volume só volta depois
+que o player confirma a pausa (sem estalo nas caixas).
+**Pausar no fim** (ao lado do "Baixar aos poucos") pausa automaticamente quando a música atual
+terminar e deixa a próxima pronta em 0:00 — útil para oração e ministração.
+**Fundo de oração** toca um pad contínuo gerado no próprio PC, em qualquer dos 12 tons (sugere
+o tom da música do louvor), com volume próprio e sem interromper a fila do YouTube Music.
 Volume em blocos de 10% (toque direto) e botões −/+ de 5%. O cartão "A seguir" mostra as próximas músicas.
 Tocar/pausar, anterior/próxima, ±10 s, barra de progresso arrastável, gostei/não gostei, aleatório, repetir
 (desligado/todas/uma), volume e mudo, **fila** (ver, pular para uma faixa, subir/descer, remover, limpar),
 **busca** no catálogo do YouTube Music (tocar agora, tocar a seguir, adicionar ao fim; aceita colar link do YouTube),
 várias conexões salvas, capa desfocada de fundo, atalhos de teclado (`espaço`, `N`, `P`, `←/→`, `↑/↓`, `L`, `D`, `S`, `R`, `M`, `/`).
+
+No **APK Android**, a música atual aparece na notificação e na tela de bloqueio com anterior /
+tocar-pausar / próxima / baixar aos poucos; o botão Voltar fecha o que estiver aberto antes de
+minimizar, e os botões físicos de volume só controlam o PC quando há um player conectado.
 
 ## Escala do louvor (DiakoHub)
 O player mostra a escala do louvor e as músicas escolhidas no [DiakoHub](https://github.com/antunesls/diakohub), na aba **Culto** do controle.
@@ -70,6 +81,8 @@ O player mostra a escala do louvor e as músicas escolhidas no [DiakoHub](https:
 
 Na aba **Culto**:
 - aparecem os cultos de hoje em diante, com a equipe do louvor e as músicas na ordem do ministro, cada uma com o **tom** e o BPM;
+- **tocar uma música da escala**: se ela já está na fila, o player pula direto para ela (sem duplicar);
+  se ainda não está, começa na hora. As setas de cada linha continuam servindo para "tocar a seguir" e "adicionar ao fim";
 - **Montar a fila do louvor** troca a fila pelas músicas do culto e deixa a 1ª pronta e **pausada**. Nada toca até alguém apertar **Tocar** (no controle, nas teclas de mídia, na bandeja ou na janela do player). Isso vale também para os anúncios de quem não tem Premium;
 - música sem link do YouTube no repertório não entra na fila e ganha um botão para buscá-la no YouTube Music;
 - na tela Controle, o rótulo mostra a posição no louvor (ex.: `TOCANDO AGORA · LOUVOR 2/5 · TOM D`);
@@ -82,8 +95,10 @@ Compatível com o plugin **API Server** do pear-desktop (`/api/v1/...`, mesmo fo
 - o APK/web também controla um pear-desktop com o API Server ligado;
 - ferramentas feitas para o pear-desktop (como o ytm-remote) funcionam com o DiakoPlayer.
 
-Extras do DiakoPlayer: `GET /api/v1/info`, `POST /api/v1/play-song {videoId}`, o evento WebSocket `LIKE_CHANGED` e,
-para o louvor, `GET /api/v1/culto` (`?refresh=1` busca de novo no DiakoHub), `GET /api/v1/repertorio` e
+Extras do DiakoPlayer: `GET /api/v1/info`, `POST /api/v1/play-song {videoId}`, o evento WebSocket `LIKE_CHANGED`,
+`POST /api/v1/fade-out {seconds|cancel}`, `POST /api/v1/stop-after-track {armed}`,
+`GET|POST /api/v1/pads {active, key, volume}` e, para o louvor, `GET /api/v1/culto`
+(`?refresh=1` busca de novo no DiakoHub), `GET /api/v1/repertorio` e
 `POST /api/v1/queue/load {videoIds: [...]}` (troca a fila e deixa a 1ª música pausada).
 
 Pedidos vindos do próprio PC (`localhost`) não precisam de autorização. Aparelhos autorizados ficam listados

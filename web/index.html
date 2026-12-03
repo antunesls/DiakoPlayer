@@ -13,7 +13,9 @@
 <link rel="icon" type="image/png" href="icons/favicon-64.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- Carrega sem bloquear: na igreja sem internet o app abre na hora com a fonte do sistema. -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
 <link rel="stylesheet" href="style.css">
 </head>
 <body data-tab="player">
@@ -114,6 +116,11 @@
     <div class="grid2">
       <button class="pad mid" data-action="shuffle" id="shuffleBtn" title="Aleatório (S)"><svg><use href="#i-shuffle"/></svg>Aleatório</button>
       <button class="pad mid" data-action="repeat" id="repeatBtn" title="Repetir (R)"><svg><use id="repeatIcon" href="#i-repeat"/></svg><span id="repeatLabel">Repetir</span></button>
+    </div>
+
+    <div class="grid2" id="extrasRow" hidden>
+      <button class="pad mid" data-action="stopAfter" id="stopAfterBtn" title="Pausa quando a música atual terminar" data-needs="stopAfter" hidden><span id="stopAfterLabel">Pausar no fim</span></button>
+      <button class="pad mid outline" id="padsBtn" title="Pad de fundo de oração" data-needs="pads" hidden>Fundo de oração</button>
     </div>
 
     <div class="upnext card">
@@ -219,6 +226,41 @@
   <footer class="sheet-brand">
     <img src="brand/logo-claro.png" alt="Igreja Diakonia Tulipas">
   </footer>
+</dialog>
+
+<dialog id="confirm" class="sheet confirm-sheet">
+  <div class="sheet-head">
+    <h2 id="confirmTitle">Confirmar</h2>
+    <button class="icon-btn" id="confirmClose" aria-label="Fechar"><svg><use href="#i-close"/></svg></button>
+  </div>
+  <p class="confirm-text" id="confirmText"></p>
+  <div class="confirm-actions">
+    <button type="button" class="chip" id="confirmNo">Cancelar</button>
+    <button type="button" class="primary-btn" id="confirmYes">Confirmar</button>
+  </div>
+</dialog>
+
+<dialog id="pads" class="sheet pads-sheet">
+  <div class="sheet-head">
+    <h2>Fundo de oração</h2>
+    <button class="icon-btn" id="padsClose" aria-label="Fechar"><svg><use href="#i-close"/></svg></button>
+  </div>
+  <section>
+    <p class="hint">O pad toca no PC, em paralelo com o YouTube Music, com volume próprio. Ideal para a oração e a ministração.</p>
+    <div class="pads-row">
+      <label for="padKey">Tom</label>
+      <select id="padKey"></select>
+    </div>
+    <div class="pads-row">
+      <label for="padVol">Volume do pad</label>
+      <input type="range" id="padVol" min="0" max="100" step="1" value="35">
+      <span id="padVolVal" class="pad-vol-val">35%</span>
+    </div>
+    <p class="hint" id="padHint"></p>
+    <div class="acoes">
+      <button type="button" class="primary-btn" id="padToggle">Tocar pad</button>
+    </div>
+  </section>
 </dialog>
 
 <div class="overlay" id="authOverlay" hidden>

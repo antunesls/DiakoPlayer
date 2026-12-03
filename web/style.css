@@ -238,6 +238,9 @@ body[data-tab="search"] #pane-search { display: flex; }
 .culto-aviso.warn { color: var(--accent); }
 .setlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .song { display: flex; align-items: center; gap: 12px; padding: 10px 8px 10px 12px; border-radius: 12px; background: var(--card); }
+.song.playable { cursor: pointer; }
+.song.playable:hover { background: var(--pad); }
+.song.playable:active { transform: scale(0.995); }
 .song .ord { font-family: var(--display); font-size: 20px; font-weight: 700; color: var(--dim); width: 22px; text-align: center; flex: none; }
 .song.current { box-shadow: inset 3px 0 0 var(--accent); }
 .song.current .ord, .song.current .item-title { color: var(--accent); }
@@ -326,3 +329,25 @@ body[data-tab="search"] #pane-search { display: flex; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.err { background: #5a1a1a; }
 @media (min-width: 880px) { .toast { bottom: 24px; } }
+
+/* Confirmação (substitui o confirm() do navegador, que falha no APK) */
+.confirm-sheet { padding-bottom: calc(16px + var(--safe-b)); }
+.confirm-text { padding: 4px 20px 0; color: var(--text); font-size: 16px; line-height: 1.45; margin: 0; }
+.confirm-actions { display: flex; gap: 10px; justify-content: flex-end; padding: 18px 20px 4px; }
+.confirm-actions .primary-btn { padding: 12px 20px; width: auto; }
+
+/* Fundo de oração (pads) */
+.pads-sheet section { padding: 6px 20px 12px; }
+.pads-row { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+.pads-row label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--dim); flex: none; width: 46px; }
+.pads-row select {
+  flex: 1; background: var(--card); border: 2px solid var(--line); border-radius: 10px; color: var(--text);
+  padding: 10px 12px; font: inherit; font-size: 16px; font-weight: 600; outline: none;
+}
+.pads-row select:focus { border-color: var(--accent); }
+.pads-row input[type=range] { flex: 1; }
+.pad-vol-val { flex: none; font-family: var(--display); font-size: 16px; font-weight: 700; min-width: 48px; text-align: right; }
+.pads-sheet .acoes { display: flex; gap: 10px; margin-top: 14px; }
+.pads-sheet .primary-btn { width: 100%; }
+.pads-sheet .primary-btn.on { background: var(--ok-bg); color: var(--ok-ink); }
+#padHint { min-height: 18px; }

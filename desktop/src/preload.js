@@ -2,7 +2,7 @@
 // Ponte mínima entre o script injetado no YouTube Music (mundo principal) e o processo main.
 const { contextBridge, ipcRenderer } = require('electron');
 
-const ALLOWED_OUT = new Set(['state', 'rpc-result', 'log']);
+const ALLOWED_OUT = new Set(['state', 'rpc-result', 'log', 'event']);
 const ALLOWED_IN = new Set(['rpc']);
 
 contextBridge.exposeInMainWorld('diakoBridge', {

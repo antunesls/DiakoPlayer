@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>DiakoPlayer — fundo de oração</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111418; color: #a9b0bb; font: 13px system-ui, sans-serif; }
+  body { display: grid; place-items: center; text-align: center; }
+</style>
+</head>
+<body>
+<div id="status">Pad parado</div>
+<script>
+// Gera um acorde contínuo (pad) em qualquer dos 12 tons, sem precisar de arquivos de áudio.
+// Chamado pelo processo main via executeJavaScript("window.padsSet({...})").
+(() => {
+  const MIDI = { C: 48, 'C#': 49, D: 50, 'D#': 51, E: 52, F: 53, 'F#': 54, G: 55, 'G#': 56, A: 57, 'A#': 58, B: 59 };
+  const freq = (m) => 440 * Math.pow(2, (m - 69) / 12);
+  const status = document.getElementById('status');
+
+  let ctx = null;
+  let bus = null;
+  let master = null;
+  let lfo = null;
+  let voices = [];
+  let currentKey = null;
+  let active = false;
+  let stopTimer = null;
+
+  function ensureCtx() {
+    if (ctx) return ctx;
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    master = ctx.createGain();
+    master.gain.value = 0;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 1500;
+    filter.Q.value = 0.5;
+    const comp = ctx.createDynamicsCompressor();
+    bus = ctx.createGain();
+    bus.gain.value = 0.9;
+    bus.connect(filter);
+    filter.connect(master);
+    master.connect(comp);
+    comp.connect(ctx.destination);
+
+    // Movimento suave (shimmer) no volume do acorde.
+    lfo = ctx.createOscillator();
+    lfo.frequency.value = 0.07;
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.value = 0.05;
+    lfo.connect(lfoGain);
+    lfoGain.connect(bus.gain);
+    lfo.start();
+    return ctx;
+  }
+
+  function fadeMaster(target, secs) {
+    const now = ctx.currentTime;
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.linearRampToValueAtTime(target, now + Math.max(0.05, secs));
+  }
+
+  function stopVoices(secs) {
+    const list = voices;
+    voices = [];
+    for (const { osc, g } of list) {
+      try {
+        const now = ctx.currentTime;
+        g.gain.cancelScheduledValues(now);
+        g.gain.setValueAtTime(g.gain.value, now);
+        g.gain.linearRampToValueAtTime(0, now + Math.max(0.05, secs));
+        osc.stop(now + Math.max(0.06, secs) + 0.05);
+      } catch {}
+    }
+  }
+
+  function buildVoices(rootMidi) {
+    stopVoices(0.9);
+    // Sem terça: o acorde serve para tom maior e menor. Raiz, quinta, oitava e quinta acima.
+    const notes = [rootMidi, rootMidi + 7, rootMidi + 12, rootMidi + 19];
+    const types = ['sine', 'triangle', 'sine', 'triangle'];
+    const gains = [0.30, 0.20, 0.16, 0.07];
+    const list = [];
+    notes.forEach((m, i) => {
+      for (const detune of [-4, 4]) {
+        const osc = ctx.createOscillator();
+        osc.type = types[i];
+        osc.frequency.value = freq(m);
+        osc.detune.value = detune;
+        const g = ctx.createGain();
+        g.gain.value = gains[i] / 2;
+        osc.connect(g);
+        g.connect(bus);
+        osc.start();
+        list.push({ osc, g });
+      }
+    });
+    voices = list;
+  }
+
+  window.padsSet = (state) => {
+    if (!state) return;
+    const on = !!state.active;
+    const key = MIDI[state.key] ? state.key : 'C';
+    const volume = Math.max(0, Math.min(100, Number(state.volume) || 0));
+
+    if (on) {
+      ensureCtx();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      if (key !== currentKey || !voices.length) {
+        currentKey = key;
+        buildVoices(MIDI[key]);
+      }
+      if (stopTimer) {
+        clearTimeout(stopTimer);
+        stopTimer = null;
+      }
+      active = true;
+      fadeMaster((volume / 100) * 0.35, 2.2);
+      status.textContent = `Pad ${key} · ${volume}%`;
+      return;
+    }
+
+    active = false;
+    status.textContent = 'Pad parado';
+    if (!ctx) return;
+    fadeMaster(0, 1.6);
+    if (stopTimer) clearTimeout(stopTimer);
+    stopTimer = setTimeout(() => {
+      if (!active) {
+        stopVoices(0.3);
+        currentKey = null;
+      }
+    }, 1900);
+  };
+
+  // Se o processo main pedir para parar o processo todo, fecha o áudio sem estalo.
+  window.addEventListener('beforeunload', () => {
+    try {
+      fadeMaster(0, 0.2);
+    } catch {}
+  });
+})();
+</script>
+</body>
+</html>

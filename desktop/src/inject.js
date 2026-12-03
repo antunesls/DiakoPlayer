@@ -21,6 +21,9 @@
     MUSIC_VIDEO_TYPE_PODCAST_EPISODE: 'PODCAST_EPISODE',
   };
 
+  // "Pausar no fim": armado pelo controle, desarmado quando dispara (ou por quem apertar play).
+  let stopAfter = false;
+
   const safe = (fn, fallback = null) => {
     try {
       const v = fn();
@@ -49,7 +52,7 @@
 
     const md = navigator.mediaSession && navigator.mediaSession.metadata;
     // A metadata do MediaSession pode estar atrasada logo após a troca de faixa.
-    const mdFresh = md && !isAdShowing() && (md.title === det.title || md.title === vd.title);
+    const mdFresh = !!(md && md.title && !isAdShowing() && (md.title === det.title || md.title === vd.title));
     const artwork = mdFresh && md.artwork && md.artwork.length ? md.artwork[md.artwork.length - 1].src : null;
     const thumbs = (det.thumbnail && det.thumbnail.thumbnails) || [];
 
@@ -85,7 +88,9 @@
 
   function getVolume() {
     const slider = $('#volume-slider');
-    const sv = slider && Number(slider.value);
+    // Mutado no YouTube Music o slider pode vir vazio: Number('') é 0 e zeraria o volume.
+    const raw = slider && slider.value !== undefined && slider.value !== null ? String(slider.value).trim() : '';
+    const sv = raw === '' ? NaN : Number(raw);
     if (Number.isFinite(sv)) return sv;
     return safe(() => api().getVolume(), 100);
   }
@@ -103,6 +108,7 @@
       shuffle: !!(playerBar() && playerBar().hasAttribute('shuffle-on')),
       like: safe(() => $('#like-button-renderer').getAttribute('like-status'), null) || 'INDIFFERENT',
       fullscreen: !!(playerBar() && playerBar().hasAttribute('player-fullscreened')),
+      stopAfter,
     };
   }
 
@@ -113,11 +119,10 @@
   };
 
   function selectedIndex(items) {
-    return items.findIndex((it) => {
+    return (items || []).findIndex((it) => {
       const r =
-        it.playlistPanelVideoRenderer ||
-        (it.playlistPanelVideoWrapperRenderer &&
-          it.playlistPanelVideoWrapperRenderer.primaryRenderer.playlistPanelVideoRenderer);
+        it?.playlistPanelVideoRenderer ||
+        it?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer;
       return r && r.selected;
     });
   }
@@ -170,6 +175,19 @@
   document.addEventListener('pointerdown', releaseOnInput, true);
   document.addEventListener('keydown', releaseOnInput, true);
 
+  // "Pausar no fim": quando a música acaba, a próxima começa e é pausada na hora (fica em 0:00).
+  document.addEventListener(
+    'ended',
+    (e) => {
+      if (!stopAfter || !(e.target instanceof HTMLMediaElement) || isAdShowing()) return;
+      stopAfter = false;
+      // Segura o começo da próxima faixa (ela fica pronta em 0:00 até alguém apertar Tocar).
+      hold(20000);
+      bridge.send('event', { type: 'STOP_AFTER' });
+    },
+    true,
+  );
+
   /** Troca a fila pelas músicas do louvor, na ordem, e deixa a primeira pronta e pausada. */
   async function loadSetlist(videoIds) {
     const queue = queueEl();
@@ -178,38 +196,41 @@
     if (!app || !store || !getSong()) return 'navigate';
     hold(20000);
     safe(() => api().pauseVideo());
-    const result = await app.networkManager.fetch('/music/get_queue', {
-      queueContextParams: store.getState().queue.queueContextParams,
-      queueInsertPosition: 'INSERT_AT_END',
-      videoIds,
-    });
-    const items = ((result && result.queueDatas) || []).map((it) => (it && it.content) || null).filter(Boolean);
-    if (!items.length) {
+    try {
+      const result = await app.networkManager.fetch('/music/get_queue', {
+        queueContextParams: store.getState().queue.queueContextParams,
+        queueInsertPosition: 'INSERT_AT_END',
+        videoIds,
+      });
+      const items = ((result && result.queueDatas) || []).map((it) => (it && it.content) || null).filter(Boolean);
+      if (!items.length) throw new Error('O YouTube Music não encontrou as músicas do louvor');
+      queue.dispatch({ type: 'CLEAR' });
+      await sleep(100);
+      queue.dispatch({
+        type: 'ADD_ITEMS',
+        payload: {
+          nextQueueItemId: store.getState().queue.nextQueueItemId,
+          index: 0,
+          items,
+          shuffleEnabled: false,
+          shouldAssignIds: true,
+        },
+      });
+      await sleep(200);
+      queue.dispatch({ type: 'SET_INDEX', payload: 0 });
+      // Espera a 1ª música entrar no player (e continua pausando enquanto isso).
+      for (let i = 0; i < 40 && safe(() => getSong().videoId) !== videoIds[0]; i++) await sleep(200);
+      await sleep(600);
+      safe(() => api().pauseVideo());
+      // Fica travado até alguém dar o play (Tocar, teclas de mídia, bandeja ou a própria janela):
+      // sem conta Premium, o YouTube Music começaria sozinho o anúncio e, depois dele, a música.
+      hold(Number.MAX_SAFE_INTEGER);
+      return { loaded: items.length, first: safe(() => getSong().videoId) };
+    } catch (e) {
+      // Sem isso, qualquer erro deixaria o player travado em pausa por 20 s.
       release();
-      throw new Error('O YouTube Music não encontrou as músicas do louvor');
+      throw e;
     }
-    queue.dispatch({ type: 'CLEAR' });
-    await sleep(100);
-    queue.dispatch({
-      type: 'ADD_ITEMS',
-      payload: {
-        nextQueueItemId: store.getState().queue.nextQueueItemId,
-        index: 0,
-        items,
-        shuffleEnabled: false,
-        shouldAssignIds: true,
-      },
-    });
-    await sleep(200);
-    queue.dispatch({ type: 'SET_INDEX', payload: 0 });
-    // Espera a 1ª música entrar no player (e continua pausando enquanto isso).
-    for (let i = 0; i < 40 && safe(() => getSong().videoId) !== videoIds[0]; i++) await sleep(200);
-    await sleep(600);
-    safe(() => api().pauseVideo());
-    // Fica travado até alguém dar o play (Tocar, teclas de mídia, bandeja ou a própria janela):
-    // sem conta Premium, o YouTube Music começaria sozinho o anúncio e, depois dele, a música.
-    hold(Number.MAX_SAFE_INTEGER);
-    return { loaded: items.length, first: safe(() => getSong().videoId) };
   }
 
   const handlers = {
@@ -264,10 +285,29 @@
     moveInQueue: (fromIndex, toIndex) =>
       queueEl() && queueEl().dispatch({ type: 'MOVE_ITEM', payload: { fromIndex, toIndex } }),
     removeFromQueue: (index) => queueEl() && queueEl().dispatch({ type: 'REMOVE_ITEM', payload: index }),
-    setQueueIndex: (index) => (release(), queueEl() && queueEl().dispatch({ type: 'SET_INDEX', payload: index })),
+    setQueueIndex: (index) => {
+      release();
+      const q = queueEl();
+      if (!q) return;
+      const i = Number(index);
+      // O YouTube Music ignora SET_INDEX para o item que já está selecionado:
+      // é o caso da 1ª música do louvor (fica pausada) — então aqui é só dar play.
+      if (selectedIndex(safe(() => q.queue.getItems(), [])) === i) {
+        safe(() => api().playVideo());
+        return;
+      }
+      q.dispatch({ type: 'SET_INDEX', payload: i });
+    },
+    setStopAfterTrack: (on) => {
+      stopAfter = !!on;
+      if (!stopAfter) release();
+      return stopAfter;
+    },
     clearQueue: () => {
       const q = queueEl();
       if (!q) return;
+      // Limpar a fila não pode deixar a trava de "montar fila do louvor" ligada.
+      release();
       safe(() => q.queue.store.store.dispatch({ type: 'SET_PLAYER_PAGE_INFO', payload: { open: false } }));
       q.dispatch({ type: 'CLEAR' });
     },

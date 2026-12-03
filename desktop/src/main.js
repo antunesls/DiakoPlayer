@@ -209,6 +209,8 @@ ipcMain.handle('pair:set-auth', (_e, enabled) => {
 });
 ipcMain.handle('pair:revoke', (_e, id) => {
   config.set({ authorizedClients: config.get('authorizedClients').filter((c) => c !== id) });
+  // Fecha o WebSocket que aquele aparelho já tinha aberto.
+  server?.dropClient(id);
   return pairInfo();
 });
 ipcMain.handle('pair:open', (_e, url) => {
@@ -241,10 +243,16 @@ async function loadSetlist(ids) {
   holdOnNextLoad = true;
   win.loadURL(`https://music.youtube.com/watch?v=${ids[0]}`);
   const limite = Date.now() + 30000;
-  while (Date.now() < limite && playerState?.song?.videoId !== ids[0]) {
+  // Espera QUALQUER música de verdade carregar (se vier anúncio antes, o videoId não bate —
+  // sem Premium o YouTube toca o anúncio primeiro). O hold segura o play até a fila ficar pronta.
+  const carregou = () => {
+    const s = playerState && playerState.song;
+    return !!(s && s.videoId && !s.isAd);
+  };
+  while (Date.now() < limite && !carregou()) {
     await new Promise((res) => setTimeout(res, 300));
   }
-  if (playerState?.song?.videoId !== ids[0]) {
+  if (!carregou()) {
     throw Object.assign(new Error('O YouTube Music demorou a abrir a 1ª música. Tente de novo.'), { status: 503 });
   }
   await new Promise((res) => setTimeout(res, 800));
@@ -288,6 +296,106 @@ ipcMain.handle('hub:refresh', async () => {
   return hub.info();
 });
 
+// ---------------- extras: fade no PC, pausa no fim e pad de oração ----------------
+// O fade roda aqui (e não no celular): aguenta queda de Wi-Fi, tela apagada e sincroniza
+// todos os controles conectados. Também evita o "estalo" de devolver o volume antes da pausa.
+let fadeJob = null;
+
+async function fadeOut(seconds) {
+  if (fadeJob) return cancelFade();
+  const s = playerState;
+  if (!s || !s.song || !s.isPlaying) throw Object.assign(new Error('Nada tocando agora'), { status: 409 });
+  const start = Number.isFinite(s.volume) ? s.volume : 100;
+  const secs = Math.max(1, Math.min(30, Number(seconds) || 5));
+  const steps = Math.max(10, Math.round(secs * 8));
+  const job = (fadeJob = { cancelled: false });
+  server?.sendEvent('FADE_CHANGED', { active: true });
+  try {
+    for (let i = 1; i <= steps; i++) {
+      if (job.cancelled) break;
+      await new Promise((r) => setTimeout(r, (secs * 1000) / steps));
+      if (job.cancelled) break;
+      await rpc('setVolume', Math.round(start * (1 - i / steps))).catch(() => {});
+    }
+    if (!job.cancelled) {
+      await rpc('pause').catch(() => {});
+      // Dá tempo de o player estabilizar a pausa antes de devolver o volume.
+      await new Promise((r) => setTimeout(r, 450));
+    }
+  } finally {
+    await rpc('setVolume', start).catch(() => {});
+    fadeJob = null;
+    server?.sendEvent('FADE_CHANGED', { active: false });
+  }
+  return { cancelled: job.cancelled, volume: start };
+}
+
+function cancelFade() {
+  if (fadeJob) fadeJob.cancelled = true;
+  return { cancelled: true };
+}
+
+const getFade = () => ({ active: !!fadeJob });
+
+const setStopAfter = (armed) => rpc('setStopAfterTrack', !!armed);
+
+const PAD_KEYS = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+let padsWin = null;
+let padsState = { active: false, key: 'C', volume: 35 };
+
+async function ensurePadsWindow() {
+  if (padsWin && !padsWin.isDestroyed()) return padsWin;
+  const w = new BrowserWindow({
+    show: false,
+    width: 240,
+    height: 140,
+    title: 'DiakoPlayer — pad',
+    icon: path.join(ASSETS, 'icon.png'),
+    skipTaskbar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  w.setMenuBarVisibility(false);
+  await w.loadFile(path.join(__dirname, 'pads.html'));
+  padsWin = w;
+  return w;
+}
+
+async function applyPads(patch) {
+  const next = { ...padsState, ...(patch || {}) };
+  next.key = PAD_KEYS.includes(next.key) ? next.key : padsState.key || 'C';
+  const vol = Number(next.volume);
+  next.volume = Number.isFinite(vol) ? Math.max(0, Math.min(100, Math.round(vol))) : padsState.volume;
+  next.active = !!next.active;
+  padsState = next;
+  try {
+    const w = await ensurePadsWindow();
+    await w.webContents.executeJavaScript(`window.padsSet(${JSON.stringify(padsState)});`);
+  } catch (e) {
+    console.error('[pads]', e.message);
+  }
+  server?.sendEvent('PADS_CHANGED', padsState);
+  return padsState;
+}
+
+const extras = {
+  fadeOut,
+  cancelFade,
+  getFade,
+  setStopAfter,
+  getPads: () => padsState,
+  setPads: applyPads,
+};
+
+// O script injetado avisa quando a música terminou com a "pausa no fim" armada.
+ipcMain.on('diako:event', (_e, ev) => {
+  if (ev && ev.type === 'STOP_AFTER') server?.sendEvent('STOP_AFTER_CHANGED', { armed: false, triggered: true });
+});
+
 // ---------------- bandeja e menu ----------------
 function updateTray() {
   if (!tray) return;
@@ -315,11 +423,17 @@ async function signInViaChrome() {
   if (signingIn) return;
   signingIn = true;
   try {
-    await dialog.showMessageBox(win, {
+    const { response } = await dialog.showMessageBox(win, {
       type: 'info',
       message: 'Vai abrir uma janela do Google Chrome.',
-      detail: 'Faça login na sua conta do YouTube Premium lá, confira que o YouTube Music abriu logado e então FECHE a janela do Chrome. Aí o DiakoPlayer importa a sessão.',
+      detail:
+        'Faça login na sua conta do YouTube Premium lá, confira que o YouTube Music abriu logado e então FECHE a janela do Chrome. Aí o DiakoPlayer importa a sessão.',
+      buttons: ['Abrir o Chrome', 'Cancelar'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
     });
+    if (response !== 0) return;
     const n = await loginWithChrome({ userDataDir: app.getPath('userData'), session: win.webContents.session });
     win.loadURL('https://music.youtube.com/');
     dialog.showMessageBox(win, { type: 'info', message: `Login concluído (${n} cookies importados).` });
@@ -402,6 +516,7 @@ app.whenReady().then(async () => {
   server = createServer({
     hub,
     loadSetlist,
+    extras,
     getConfig: () => config.get(),
     setConfig: (p) => config.set(p),
     rpc,
@@ -431,9 +546,13 @@ app.whenReady().then(async () => {
 app.on('before-quit', () => {
   quitting = true;
   globalShortcut.unregisterAll();
+  cancelFade();
   server?.close();
   hub?.stop();
   stopDiscovery?.();
+  try {
+    padsWin?.destroy();
+  } catch {}
 });
 
 app.on('window-all-closed', () => {

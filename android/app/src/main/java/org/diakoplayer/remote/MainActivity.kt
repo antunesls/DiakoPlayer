@@ -2,7 +2,9 @@ package org.diakoplayer.remote
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -11,6 +13,8 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.JsResult
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -22,17 +26,24 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.util.Collections
 import java.util.concurrent.Executors
 
 /**
  * Casca nativa do controle: mostra a interface web empacotada (pasta /web) num WebView e
- * oferece o que o navegador não consegue: descoberta do PC por UDP, botões de volume e tela ligada.
+ * oferece o que o navegador não consegue: descoberta do PC por UDP, botões de volume,
+ * tela ligada, notificação de mídia (tela de bloqueio) e botão Voltar inteligente.
  */
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private val io = Executors.newSingleThreadExecutor()
+
+    /** Só manda os botões físicos de volume para o PC quando há um player conectado. */
+    @Volatile
+    private var volumeKeysToPc = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,6 +82,21 @@ class MainActivity : Activity() {
         webView.setBackgroundColor(0xFF0B0B0F.toInt())
         webView.addJavascriptInterface(Bridge(), "DiakoNative")
         webView.webViewClient = AssetClient()
+        // Sem WebChromeClient o confirm() do JavaScript retorna sempre falso e o usuário
+        // não consegue confirmar "limpar fila" ou "montar a fila do louvor".
+        webView.webChromeClient = DialogClient()
+
+        // Comandos da notificação / tela de bloqueio vão para a interface web.
+        MediaService.onCommand = { cmd ->
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "window.diakoMediaCommand && window.diakoMediaCommand(${JSONObject.quote(cmd)})",
+                    null,
+                )
+            }
+        }
+        askNotificationPermission()
+        registerBackCallback()
 
         if (savedInstanceState != null) webView.restoreState(savedInstanceState)
         else webView.loadUrl("http://$ASSET_HOST/index.html")
@@ -81,7 +107,7 @@ class MainActivity : Activity() {
         webView.saveState(outState)
     }
 
-    // Botões físicos de volume controlam o volume do PC.
+    // Botões físicos de volume controlam o volume do PC (quando conectado).
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val dir = when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> 1
@@ -89,6 +115,7 @@ class MainActivity : Activity() {
             else -> 0
         }
         if (dir != 0) {
+            if (!volumeKeysToPc) return super.dispatchKeyEvent(event)
             if (event.action == KeyEvent.ACTION_DOWN) {
                 webView.evaluateJavascript("window.diakoVolumeStep && window.diakoVolumeStep($dir)", null)
             }
@@ -97,16 +124,66 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
+    /** Voltar: fecha modais/abas antes de mandar o app para segundo plano. */
+    private fun goBack() {
+        webView.evaluateJavascript("window.diakoBack ? window.diakoBack() : false") { result ->
+            if (result != "true") moveTaskToBack(true)
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        // Mantém o app vivo em segundo plano em vez de fechar.
-        moveTaskToBack(true)
+        goBack()
+    }
+
+    @SuppressLint("NewApi")
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            ) { goBack() }
+        }
+    }
+
+    private fun askNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7) }
+        }
     }
 
     override fun onDestroy() {
+        MediaService.onCommand = null
+        // Sem a interface viva os botões da notificação não teriam para onde ir.
+        MediaService.stop(this)
         io.shutdownNow()
         webView.destroy()
         super.onDestroy()
+    }
+
+    /** Diálogos do JavaScript (alert/confirm) — o WebView do Android não mostra sozinho. */
+    private inner class DialogClient : WebChromeClient() {
+        override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+            if (result == null) return false
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok) { _, _ -> result.confirm() }
+                .setOnCancelListener { result.cancel() }
+                .show()
+            return true
+        }
+
+        override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+            if (result == null) return false
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok) { _, _ -> result.confirm() }
+                .setNegativeButton(android.R.string.cancel) { _, _ -> result.cancel() }
+                .setOnCancelListener { result.cancel() }
+                .show()
+            return true
+        }
     }
 
     /** Serve os arquivos de assets/web como se fossem um site http://app.diakoplayer/. */
@@ -165,6 +242,18 @@ class MainActivity : Activity() {
             }
         }
 
+        /** Estado da música (JSON) para a notificação e a tela de bloqueio. */
+        @JavascriptInterface
+        fun mediaUpdate(json: String) {
+            runOnUiThread {
+                val obj = runCatching { JSONObject(json) }.getOrNull() ?: return@runOnUiThread
+                val connected = obj.optBoolean("connected", false)
+                volumeKeysToPc = connected
+                if (connected) MediaService.start(this@MainActivity, json)
+                else MediaService.stop(this@MainActivity)
+            }
+        }
+
         @JavascriptInterface
         fun platform(): String = "android"
     }
@@ -183,8 +272,9 @@ class MainActivity : Activity() {
                 val payload = DISCOVERY_MAGIC.toByteArray()
                 val targets = buildList {
                     add(InetAddress.getByName("255.255.255.255"))
-                    subnetBroadcast(wifi)?.let { add(it) }
-                }
+                    // Broadcast real de cada interface (funciona em rede /16, /22, /23...).
+                    addAll(broadcastAddresses())
+                }.distinct()
                 val deadline = System.currentTimeMillis() + 2000
                 var nextSend = 0L
                 val buf = ByteArray(2048)
@@ -222,14 +312,20 @@ class MainActivity : Activity() {
         return result
     }
 
-    @Suppress("DEPRECATION")
-    private fun subnetBroadcast(wifi: WifiManager): InetAddress? {
-        val dhcp = wifi.dhcpInfo ?: return null
-        if (dhcp.ipAddress == 0) return null
-        val mask = if (dhcp.netmask != 0) dhcp.netmask else 0x00FFFFFF // padrão /24 (little-endian)
-        val bcast = (dhcp.ipAddress and mask) or mask.inv()
-        val bytes = ByteArray(4) { i -> (bcast shr (i * 8) and 0xFF).toByte() }
-        return InetAddress.getByAddress(bytes)
+    /** Endereços de broadcast de todas as interfaces ativas (IPv4). */
+    private fun broadcastAddresses(): List<InetAddress> {
+        val out = ArrayList<InetAddress>()
+        try {
+            for (nif in Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp || nif.isLoopback) continue
+                for (ia in nif.interfaceAddresses) {
+                    val b = ia.broadcast ?: continue
+                    if (b.address.size == 4) out.add(b)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
     }
 
     companion object {

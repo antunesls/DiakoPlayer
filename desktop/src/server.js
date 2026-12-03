@@ -34,7 +34,7 @@ const MIME = {
  * @param {(videoIds: string[]) => Promise<object>} deps.loadSetlist  monta a fila sem tocar
  */
 function createServer(deps) {
-  const { getConfig, setConfig, rpc, getState, navigateToSong, askApproval, webRoot, version, hub, loadSetlist } = deps;
+  const { getConfig, setConfig, rpc, getState, navigateToSong, askApproval, webRoot, version, hub, loadSetlist, extras } = deps;
 
   // ---------- autenticação (token = id.hmac) ----------
   const sign = (id) => {
@@ -126,12 +126,17 @@ function createServer(deps) {
 
   route('GET', `${API}/info`, () => [
     200,
-    { app: 'diakoplayer', version, authEnabled: getConfig().authEnabled, features: ['play-song', 'culto', 'load-queue'] },
+    {
+      app: 'diakoplayer',
+      version,
+      authEnabled: getConfig().authEnabled,
+      features: ['play-song', 'culto', 'load-queue', 'fade', 'pads', 'stop-after'],
+    },
   ]);
 
   // ---------- extensões do DiakoPlayer: louvor do DiakoHub ----------
   route('GET', `${API}/culto`, async ({ query }) => {
-    if (query.get('refresh') === '1') await hub.refresh();
+    if (query.get('refresh') === '1') await hub.refresh(true);
     return [200, hub.culto()];
   });
   route('GET', `${API}/repertorio`, () => [200, { configured: hub.info().configured, musicas: hub.repertorio() }]);
@@ -185,8 +190,8 @@ function createServer(deps) {
     const q = await rpc('getQueue');
     const items = (q && q.items) || [];
     const renderer = (it) =>
-      it.playlistPanelVideoRenderer ||
-      (it.playlistPanelVideoWrapperRenderer && it.playlistPanelVideoWrapperRenderer.primaryRenderer.playlistPanelVideoRenderer);
+      it?.playlistPanelVideoRenderer ||
+      it?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer;
     const cur = items.findIndex((it) => renderer(it)?.selected);
     const next = items[cur + 1] && renderer(items[cur + 1]);
     if (!next) return [204];
@@ -222,6 +227,30 @@ function createServer(deps) {
     if (r === 'navigate') navigateToSong(id);
   }));
 
+  // Extensão do DiakoPlayer: fade-out no PC (sobrevive a Wi-Fi ruim / tela apagada).
+  route('POST', `${API}/fade-out`, async ({ body }) => {
+    if (body.cancel || body.seconds === 0) return [200, await extras.cancelFade()];
+    return [200, await extras.fadeOut(num(body.seconds ?? 5, 'seconds'))];
+  });
+  route('GET', `${API}/fade-out`, () => [200, extras.getFade()]);
+
+  // Extensão do DiakoPlayer: pausa quando a música atual terminar.
+  route('POST', `${API}/stop-after-track`, async ({ body }) => {
+    const armed = !!body.armed;
+    await extras.setStopAfter(armed);
+    return [200, { armed }];
+  });
+
+  // Extensão do DiakoPlayer: pad de fundo de oração (áudio gerado no PC).
+  route('GET', `${API}/pads`, () => [200, extras.getPads()]);
+  route('POST', `${API}/pads`, async ({ body }) => {
+    const patch = {};
+    if (body.active !== undefined) patch.active = !!body.active;
+    if (body.key !== undefined) patch.key = String(body.key);
+    if (body.volume !== undefined) patch.volume = num(body.volume, 'volume');
+    return [200, await extras.setPads(patch)];
+  });
+
   // Pareamento: o aparelho pede um token; o PC mostra um diálogo de aprovação.
   route('POST', '/auth/{id}', async ({ params, req }) => {
     const id = decodeURIComponent(params.id).slice(0, 128);
@@ -239,10 +268,16 @@ function createServer(deps) {
 
   // ---------- arquivos estáticos (controle web) ----------
   function serveStatic(req, res, pathname) {
-    let rel = decodeURIComponent(pathname);
+    let rel;
+    try {
+      rel = decodeURIComponent(pathname);
+    } catch {
+      return send(res, 400, { error: 'endereço inválido' });
+    }
     if (rel === '/' || rel === '') rel = '/index.html';
+    const root = path.normalize(webRoot);
     const file = path.normalize(path.join(webRoot, rel));
-    if (!file.startsWith(path.normalize(webRoot))) return send(res, 403);
+    if (file !== root && !file.startsWith(root + path.sep)) return send(res, 403);
     fs.readFile(file, (err, data) => {
       if (err) return send(res, 404, { error: 'não encontrado' });
       res.writeHead(200, {
@@ -294,6 +329,7 @@ function createServer(deps) {
       return socket.destroy();
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.__clientToken = url.searchParams.get('token') || '';
       const s = getState();
       ws.send(JSON.stringify({ type: 'PLAYER_INFO', ...playerInfo(s) }));
     });
@@ -308,6 +344,8 @@ function createServer(deps) {
     repeat: s?.repeat || 'NONE',
     shuffle: !!s?.shuffle,
     like: s?.like || 'INDIFFERENT',
+    stopAfter: !!s?.stopAfter,
+    fadeActive: !!(extras && extras.getFade().active),
   });
 
   const broadcast = (type, payload) => {
@@ -334,6 +372,16 @@ function createServer(deps) {
     if (prev?.repeat !== next.repeat) broadcast('REPEAT_CHANGED', { repeat: next.repeat });
     if (!!prev?.shuffle !== !!next.shuffle) broadcast('SHUFFLE_CHANGED', { shuffle: next.shuffle });
     if (prev?.like !== next.like) broadcast('LIKE_CHANGED', { like: next.like });
+    if (!!prev?.stopAfter !== !!next.stopAfter) broadcast('STOP_AFTER_CHANGED', { armed: !!next.stopAfter });
+  }
+
+  /** Encerra as conexões de um aparelho revogado. */
+  function dropClient(id) {
+    const token = sign(id);
+    for (const c of wss.clients) {
+      if (c.readyState !== 1) continue;
+      if (c.__clientToken === token) c.terminate();
+    }
   }
 
   return {
@@ -348,6 +396,8 @@ function createServer(deps) {
       server.close();
     },
     onStateChange,
+    sendEvent: broadcast,
+    dropClient,
     clientCount: () => wss.clients.size,
   };
 }
